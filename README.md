@@ -124,7 +124,10 @@ flowchart TD
   ones. Names confirmed to be structurally weak performers (not just
   temporarily out of favor) stay excluded even after conditions loosen
   elsewhere; a single bad month is distinguished from a sustained pattern
-  before either confirming an exclusion or admitting a new name.
+  before either confirming an exclusion or admitting a new name. The list
+  is not fixed: names put on hold after losses stay observe-only and come
+  back a few at a time, each limited to one open position until it has a
+  record of its own.
 - **Risk caps scale with the tradeable roster, not just with capital** — as
   more independently-vetted, largely uncorrelated names are added to the
   tradeable set, the total open-risk budget can reasonably increase (a
@@ -182,11 +185,12 @@ flowchart TD
         direction LR
         P1["Buying power +<br/>account value"] --> P2["Risk caps, as a share of account value:<br/>per-spread / total / per-name / sector"]
         P2 --> P3["Credit floor + quote ceiling<br/>+ netting guard + overheat filter"]
+        P3 --> P4["Two-level loss limits<br/>+ earnings blackout"]
     end
     subgraph LIVE["While Open"]
         direction LR
         L1[Profit target]
-        L2["Moneyness-aware<br/>stop loss"]
+        L2["Moneyness-aware stop<br/>+ volatility-scaled hold"]
         L3["Staged expiration<br/>handling"]
     end
     subgraph BOOK["Execution & Bookkeeping"]
@@ -230,7 +234,9 @@ flowchart TD
 - **No entries from an unreadable or missing ledger** — the caps are computed
   from the ledger. If it can't be read, or the broker holds positions the
   ledger has no record of, the run places nothing for that account and
-  alerts, instead of reading an empty book as room to trade
+  alerts, instead of reading an empty book as room to trade. A fill that
+  another run has made but not yet booked is matched to the broker position
+  by contract and quantity, so it is not mistaken for a missing ledger
 - **Cross-run entry lock** — the check-then-order step and each
   cancel-then-replace step run under a lock shared by all runs, and a fill
   another run hasn't booked yet still counts against the caps
@@ -265,13 +271,22 @@ flowchart TD
   contracts together, so an overlapping book could otherwise create a
   position neither the ledger nor the broker can price or close). Shared
   strikes are still allowed when they don't net to zero
-- **Monthly drawdown circuit breaker** — all new entries pause automatically
-  if month-to-date realized P&L breaches a configured loss limit
-- **Earnings blackout** — entries are skipped within a configurable window
-  around earnings announcements. The date is looked up again at order time,
-  and an unknown date blocks the entry rather than allowing it. When the
-  source gives a date range instead of a confirmed day, the blackout and the
-  expiry rules use both ends of the range
+- **Two levels of loss limits** — a monthly circuit breaker pauses new
+  entries once the month's losses pass a share of the account; it resets each
+  month. A cumulative control, measured from a fixed starting point, spans
+  months: at a first level it halves the open-risk caps until the account has
+  recovered part of the loss; at a second level it stops new entries until
+  the owner restarts them by hand. The loss of a position held past its stop
+  counts toward the monthly breaker and the first level; the manual stop reads
+  realized losses only, so a mark that later recovers can't trigger it
+- **Earnings blackout** — entries are skipped from a few days before an
+  earnings report through the first trading day after it, and no new position
+  may expire on or after the next report. The date is looked up again at
+  order time, and an unknown date blocks the entry rather than allowing it.
+  The "after" side reads the company's report history: the public calendar
+  switches to the next quarter as soon as a report is out, which had left the
+  day after a report unprotected. When the source gives a date range instead
+  of a confirmed day, the blackout and the expiry rules use both ends
 - **Overheat filter** — no new put spread on a day when the underlying has
   spiked up by more than its own typical daily range, or closed above its
   upper volatility band. A short strike chosen on such a day sits just under
@@ -285,10 +300,13 @@ flowchart TD
 - **Concentration guard** — simultaneous signals across correlated tickers
   are flagged as a single macro bet, not independent trades
 - **Observe-only candidates, tradable names first** — names still under
-  evaluation are screened and priced but never ordered; the refusal records
-  exactly what would have been traded, so the cost of excluding a name is
-  measurable. When a run has more signals than slots, names cleared for
-  trading are always processed before observe-only ones
+  evaluation, or put on hold after losses, are screened and priced but never
+  ordered; the refusal records exactly what would have been traded, expiry
+  included, and a read-only report scores those would-be trades against real
+  prices. When a run has more signals than slots, names cleared for trading
+  are always processed before observe-only ones
+- **Staged re-enable** — names come off hold a few at a time on a set date,
+  each limited to one open position until it has a record of its own
 - **Data-quality guards** — option quotes whose delta drifts too far from target
   (an incomplete streamer snapshot) or that are one-sided (missing bid or ask)
   are rejected before an order is ever built
@@ -315,6 +333,15 @@ flowchart TD
   turn a likely max-profit expiry into a realized loss. Where that multiple
   is beyond the spread's maximum loss (a wide, low-credit spread), a share of
   the maximum loss is used instead, so every position has a reachable stop
+- **Stop hold, scaled to volatility** — at the stop the spread is usually
+  priced near fair value, so closing and holding have about the same expected
+  result; holding mainly widens the range of outcomes. A due stop is
+  therefore held only while plenty of time is left and the stock is a small
+  fraction of its own expected move below the short strike, with
+  safeguards: one held position at a time, a cap on its maximum loss as a
+  share of the account, no report before expiry, its loss counted by the
+  loss limits, and any missing input means the stop fires. A stop barely in
+  the money waits one run for confirmation
 - **Unknown price is not treated as danger** — if the underlying's price
   can't be read, the position is held and an alert is sent, and the check
   runs again on the next pass. Only on expiration day does an unknown price
@@ -586,17 +613,24 @@ follows the same path:
 
 1. **Evidence first** — the ledger, broker data or logs; no change on a guess.
    Where a change depends on live prices, a read-only probe measures them first.
+   Rules that depend on outside data (calendars, quotes, order status) are
+   checked against what that data actually returns, not against an assumption.
 2. **Owner's explicit approval** — risk logic, caps and pricing change only
    with a deliberate decision by the account owner.
 3. **Tests** — the full suite passes; cap values and the tradable list are
    pinned by tests, so a silent drift fails the suite.
-4. **Records** — every change lands in a changelog and a decision log with its
+4. **Independent review** — a separate reviewer, given only the code and the
+   intent, looks for defects before merge; its findings are reported in full
+   and fixed or explicitly deferred with a reason. Every change that touches
+   risk logic also lists its failure scenarios (data outages, gaps, corporate
+   actions, overlapping runs, corrupt state) and how each is handled.
+5. **Records** — every change lands in a changelog and a decision log with its
    reason and the data behind it, including corrections when an earlier
    reading turns out wrong.
-5. **Live dry-run before deploy** — the change runs end to end against the
+6. **Live dry-run before deploy** — the change runs end to end against the
    real broker in dry-run mode (orders are validated, never placed) from a
    separate checkout, so the scheduled jobs keep running the deployed code.
-6. **Reviewed, then deployed** — merged after review and pulled on the
+7. **Reviewed, then deployed** — merged after review and pulled on the
    server; schedule changes are re-installed separately.
 
 Results are compared like with like: one change at a time where possible,
@@ -641,6 +675,17 @@ design. The text was corrected to say what the code does.
 - **What tests can't show is said so** — a change verified only against a
   simulated broker is recorded as "not verified live" until a diagnostic or
   a real run confirms it.
+- **Independent review before every risk change** — reviews of the stop-hold
+  rule found, among others, a held position dropping out of the loss limits
+  when a price lookup failed, and a hold kept without being recorded when a
+  state write failed. All were fixed before merge; none would have held a
+  position that should have been closed.
+- **Outside-data assumptions are audited** — a read-only script checks, on the
+  live host, what each rule assumes about calendars, report history, quotes,
+  marks, order status and option chains, and counts how often each guard has
+  actually fired. It was written after a live entry on the day after an
+  earnings report showed that the post-report blackout had relied on a
+  calendar behaviour that does not hold.
 
 ---
 
@@ -665,9 +710,24 @@ or account figures — those stay private):
   market-data library's response format made the earnings lookup quietly
   report "no earnings date" for every ticker, so the blackout looked active
   but never fired. The lookup now handles both formats and logs every
-  failure instead of swallowing it. The blackout also covers the
-  post-announcement repricing window, not just the run-up, and expiries
-  next to an earnings date are never chosen.
+  failure instead of swallowing it. The blackout now runs from a few days
+  before a report through the first trading day after it, and no new
+  position may expire on or after the next report. The "after" side reads
+  the company's report history, because the public calendar moves to the
+  next quarter as soon as a report is out; a live entry on the day after a
+  report is what exposed that.
+- **Two levels of loss limits** — the monthly circuit breaker is now joined
+  by a cumulative control that spans months: past a first level it halves the
+  open-risk caps until part of the loss is recovered, and past a second level
+  it stops new entries until the owner restarts them by hand.
+- **Holds and staged re-enable** — names put on hold after losses keep being
+  screened and priced as observe-only, and a read-only report scores those
+  would-be trades against real prices. They come back a few at a time, each
+  limited to one open position at first.
+- **Independent review and outside-data audits** — every risk change gets a
+  separate pre-merge review that lists its failure scenarios, and a read-only
+  script checks on the live host what each rule assumes about calendars,
+  quotes, order status and option chains.
 - **Broker exports cross-checked** — quarterly exports can silently omit
   rows, and legitimate split fills look like duplicates. Monthly totals are
   reconciled against separate monthly exports and opening/closing legs are
@@ -700,8 +760,11 @@ or account figures — those stay private):
   calendar proximity to expiration; a marginal, easily-reversible breach is
   no longer treated the same as a position genuinely at risk. Loss-limit
   closes follow the same principle: the stop fires only when the short strike
-  is actually in the money. If the underlying's price can't be read, the
-  position is held and an alert is sent, except on expiration day.
+  is actually in the money. A due stop can still be held while the stock is
+  a small fraction of its own expected move past the strike, under a set of
+  safeguards, and a stop barely in the money waits one run for confirmation.
+  If the underlying's price can't be read, the position is held and an alert
+  is sent, except on expiration day.
 - **Per-instrument-class credit floor** — the minimum acceptable premium
   relative to defined risk is no longer a full exemption for any instrument
   class; index/cash-settled products get their own floor, calibrated
